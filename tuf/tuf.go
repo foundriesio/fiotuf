@@ -51,7 +51,11 @@ type FioTuf struct {
 // provisioned root metadata, it fetches the initial root from the repository and trusts it on first use: the
 // device gateway is reached over mutual TLS, with the CA the device got when it registered.
 func NewFioTuf(config *sotatoml.AppConfig, client *http.Client) (*FioTuf, error) {
-	up, err := newFioUpdater(config, client, "")
+	// Only read a saved or provisioned root: there is nothing to save until a refresh
+	up, err := newFioUpdater(config, client, "", true)
+	if errors.Is(err, os.ErrNotExist) {
+		up, err = newFioUpdater(config, client, "", false)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +70,7 @@ func NewFioTuf(config *sotatoml.AppConfig, client *http.Client) (*FioTuf, error)
 }
 
 func (fiotuf *FioTuf) RefreshTuf(localRepoPath string) error {
-	up, err := newFioUpdater(fiotuf.config, fiotuf.client, localRepoPath)
+	up, err := newFioUpdater(fiotuf.config, fiotuf.client, localRepoPath, false)
 	if err != nil {
 		return err
 	}
@@ -80,8 +84,27 @@ func (fiotuf *FioTuf) RefreshTuf(localRepoPath string) error {
 	return nil
 }
 
+// LoadLocal loads the metadata saved by the last refresh, without contacting the repository. It fails with an
+// error wrapping os.ErrNotExist if no refresh saved any, and with another error if the metadata is invalid or
+// expired.
+func (fiotuf *FioTuf) LoadLocal() error {
+	up, err := newFioUpdater(fiotuf.config, fiotuf.client, "", true)
+	if err != nil {
+		return err
+	}
+	if err = up.Refresh(); err != nil {
+		return fmt.Errorf("failed to load local trusted metadata: %w", err)
+	}
+	fiotuf.fioUpdater = up
+	return nil
+}
+
+// GetTargets returns the targets of the trusted metadata, or nil if neither RefreshTuf nor LoadLocal loaded any.
 func (fiotuf *FioTuf) GetTargets() map[string]*metadata.TargetFiles {
-	return fiotuf.fioUpdater.GetTopLevelTargets()
+	if targets := fiotuf.fioUpdater.GetTrustedMetadataSet().Targets[metadata.TARGETS]; targets != nil {
+		return targets.Signed.Targets
+	}
+	return nil
 }
 
 func (fiotuf *FioTuf) GetRoot() *metadata.Metadata[metadata.RootType] {
@@ -209,7 +232,8 @@ func getTufCfg(client *http.Client, repoUrl, tag, localMetadataDir string, fetch
 }
 
 // newFioUpdater creates an updater for the device gateway's repository, or for the one at localRepoPath if set.
-func newFioUpdater(config *sotatoml.AppConfig, client *http.Client, localRepoPath string) (*updater.Updater, error) {
+// A localOnly updater only loads the metadata saved by earlier refreshes.
+func newFioUpdater(config *sotatoml.AppConfig, client *http.Client, localRepoPath string, localOnly bool) (*updater.Updater, error) {
 	repoUrl := ""
 	if localRepoPath == "" {
 		repoUrl = config.GetDefault("tls.server", defaultServer) + "/repo"
@@ -220,16 +244,18 @@ func newFioUpdater(config *sotatoml.AppConfig, client *http.Client, localRepoPat
 			repoUrl = "file://" + localRepoPath
 		}
 	}
-	slog.Debug("Creating TUF updater", "repo", repoUrl)
+	slog.Debug("Creating TUF updater", "repo", repoUrl, "local_only", localOnly)
 
 	tag := config.Get("pacman.tags")
 	localMetadataDir := filepath.Join(config.GetDefault("storage.path", defaultStorageDir), "tuf")
-	// Only trust a root from the device gateway
-	fetchRoot := localRepoPath == ""
+	// Only trust a root from the device gateway, and only when going online
+	fetchRoot := localRepoPath == "" && !localOnly
 	tufCfg, err := getTufCfg(client, repoUrl, tag, localMetadataDir, fetchRoot)
 	if err != nil {
 		return nil, err
 	}
+	tufCfg.UnsafeLocalMode = localOnly
+	tufCfg.DisableLocalCache = localOnly // only read the saved metadata
 
 	// create a new Updater instance
 	up, err := updater.New(tufCfg)
