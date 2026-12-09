@@ -1,9 +1,10 @@
 package tuf
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,11 +14,16 @@ import (
 
 	"github.com/foundriesio/fioconfig/sotatoml"
 	"github.com/foundriesio/fioconfig/transport"
-	"github.com/go-logr/stdr"
+	"github.com/go-logr/logr"
 	"github.com/theupdateframework/go-tuf/v2/metadata"
 	"github.com/theupdateframework/go-tuf/v2/metadata/config"
 	"github.com/theupdateframework/go-tuf/v2/metadata/updater"
 )
+
+func init() {
+	// go-tuf logs every step at info level: keep it at debug, where it does not crowd the caller's output
+	metadata.SetLogger(logr.FromSlogHandler(debugHandler{}))
+}
 
 type FioFetcher struct {
 	client  *http.Client
@@ -47,8 +53,6 @@ func NewFioTuf(config *sotatoml.AppConfig, client *http.Client) (*FioTuf, error)
 }
 
 func (fiotuf *FioTuf) RefreshTuf(localRepoPath string) error {
-	metadata.SetLogger(stdr.New(log.New(os.Stdout, "", log.LstdFlags)))
-
 	up, err := newFioUpdater(fiotuf.config, fiotuf.client, localRepoPath)
 	if err != nil {
 		return err
@@ -56,15 +60,10 @@ func (fiotuf *FioTuf) RefreshTuf(localRepoPath string) error {
 	fiotuf.fioUpdater = up
 
 	// try to build the top-level metadata
-	err = up.Refresh()
-	if err != nil {
-		log.Println("failed to refresh trusted metadata: ", err)
-		return err
+	if err = up.Refresh(); err != nil {
+		return fmt.Errorf("failed to refresh trusted metadata: %w", err)
 	}
-	log.Println("TUF refresh successful")
-	// for name := range up.GetTopLevelTargets() {
-	// 	log.Println("target name " + name)
-	// }
+	slog.Debug("TUF refresh successful")
 	return nil
 }
 
@@ -87,7 +86,7 @@ func (d *FioFetcher) DownloadFile(urlPath string, maxLength int64, timeout time.
 }
 
 func readLocalFile(filePath string) ([]byte, error) {
-	log.Println("Reading local file:", filePath)
+	slog.Debug("Reading local file", "path", filePath)
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return nil, &metadata.ErrDownloadHTTP{StatusCode: 404, URL: "file://" + filePath}
@@ -96,7 +95,7 @@ func readLocalFile(filePath string) ([]byte, error) {
 }
 
 func readRemoteFile(d *FioFetcher, urlPath string, maxLength int64) ([]byte, error) {
-	log.Println("Fetching remote file: " + urlPath)
+	slog.Debug("Fetching remote file", "url", urlPath)
 	headers := make(map[string]string)
 	headers["x-ats-tags"] = d.tag
 	res, err := transport.HttpGet(d.client, urlPath, headers)
@@ -145,13 +144,12 @@ func getTufCfg(client *http.Client, repoUrl string, tag string) (*config.Updater
 
 	rootPath := filepath.Join(localMetadataDir, "root.json")
 	if _, err := os.Stat(rootPath); errors.Is(err, os.ErrNotExist) {
-		log.Printf("%s does not exist. Trying to import initial root metadata\n", rootPath)
+		slog.Debug("Importing initial root metadata", "missing", rootPath)
 		deviceType := "ci" // or "prod"
 		existingRootPath := ""
 		for i := 1; i < 100; i++ {
 			importRootPath := filepath.Join(provPath, deviceType, strconv.Itoa(i)+".root.json")
 			if _, err := os.Stat(importRootPath); errors.Is(err, os.ErrNotExist) {
-				log.Printf("%s does not exist\n", importRootPath)
 				break
 			} else {
 				existingRootPath = importRootPath
@@ -159,25 +157,21 @@ func getTufCfg(client *http.Client, repoUrl string, tag string) (*config.Updater
 		}
 
 		if existingRootPath != "" {
-			log.Printf("Importing %s", existingRootPath)
+			slog.Debug("Importing initial root metadata", "path", existingRootPath)
 			rootPath = existingRootPath
 		} else {
-			msg := "unable to find initial root metadata"
-			log.Println(msg)
-			return nil, errors.New(msg)
+			return nil, errors.New("unable to find initial root metadata")
 		}
 	}
 
 	rootBytes, err := os.ReadFile(rootPath)
 	if err != nil {
-		log.Println("os.ReadFile error")
 		return nil, err
 	}
 
 	// create updater configuration
 	cfg, err := config.New(repoUrl, rootBytes) // default config
 	if err != nil {
-		log.Println("config.New(repoUrl, error")
 		return nil, err
 	}
 	cfg.LocalMetadataDir = localMetadataDir
@@ -204,24 +198,39 @@ func newFioUpdater(config *sotatoml.AppConfig, client *http.Client, localRepoPat
 		}
 	}
 
-	if localRepoPath == "" {
-		log.Println("Refreshing TUF metadata from device gateway")
-	} else {
-		log.Println("Refreshing TUF metadata from", repoUrl)
-	}
+	slog.Debug("Creating TUF updater", "repo", repoUrl)
 
 	tag := config.Get("pacman.tags")
 	tufCfg, err := getTufCfg(client, repoUrl, tag)
 	if err != nil {
-		log.Println("failed to create Config instance: ", err)
 		return nil, err
 	}
 
 	// create a new Updater instance
 	up, err := updater.New(tufCfg)
 	if err != nil {
-		log.Println("failed to create Updater instance: ", err)
-		return nil, err
+		return nil, fmt.Errorf("failed to create TUF updater: %w", err)
 	}
-	return up, err
+	return up, nil
+}
+
+// debugHandler logs every record through slog's default handler, at debug level.
+type debugHandler struct{ attrs []slog.Attr }
+
+func (h debugHandler) Enabled(ctx context.Context, _ slog.Level) bool {
+	return slog.Default().Handler().Enabled(ctx, slog.LevelDebug)
+}
+
+func (h debugHandler) Handle(ctx context.Context, r slog.Record) error {
+	r.Level = slog.LevelDebug
+	r.AddAttrs(h.attrs...)
+	return slog.Default().Handler().Handle(ctx, r)
+}
+
+func (h debugHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return debugHandler{attrs: append(append([]slog.Attr{}, h.attrs...), attrs...)}
+}
+
+func (h debugHandler) WithGroup(string) slog.Handler {
+	return h
 }
