@@ -114,6 +114,7 @@ func TestFetchesAndSavesInitialRoot(t *testing.T) {
 	saved, err := os.ReadFile(filepath.Join(tufDir, "root.json"))
 	require.NoError(t, err)
 	assert.Equal(t, r.files["1.root.json"], saved)
+	assert.Nil(t, tufClient.GetTargets(), "no targets before a refresh")
 
 	require.NoError(t, tufClient.RefreshTuf(""))
 	assert.Contains(t, tufClient.GetTargets(), "default-1")
@@ -149,4 +150,21 @@ func TestRejectsInvalidInitialRoot(t *testing.T) {
 	_, err := NewFioTuf(cfg, r.server.Client())
 	require.ErrorContains(t, err, "invalid initial root metadata")
 	assert.NoFileExists(t, filepath.Join(tufDir, "root.json"))
+}
+
+func TestLoadLocal(t *testing.T) {
+	r := newTestRepo(t)
+	cfg, _ := newTestConfig(t, r)
+
+	tufClient, err := NewFioTuf(cfg, r.server.Client())
+	require.NoError(t, err)
+	require.ErrorIs(t, tufClient.LoadLocal(), os.ErrNotExist, "nothing saved before a refresh")
+	require.NoError(t, tufClient.RefreshTuf(""))
+
+	// The saved metadata loads without the repository
+	r.server.Close()
+	tufClient, err = NewFioTuf(cfg, r.server.Client())
+	require.NoError(t, err)
+	require.NoError(t, tufClient.LoadLocal())
+	assert.Contains(t, tufClient.GetTargets(), "default-1")
 }
