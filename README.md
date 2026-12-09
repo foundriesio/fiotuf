@@ -68,3 +68,9 @@ Fragments might be, for example be present in the `/etc/sota/conf.d/` directory.
 This is typically the case for the `tags` field, when `fioconfig` is used to set the device tag.
 
 Setting up the configuration file, as well as the device private key and certificates is usually done during the registration process, by a tool such as [lmp-device-register](https://github.com/foundriesio/lmp-device-register).
+
+## Initial Root Metadata
+
+TUF metadata is kept in the `tuf` directory under `storage.path`. On first use, the initial root metadata is taken
+from `/usr/lib/sota/tuf/ci/<N>.root.json` if the image provides it. Otherwise it is fetched from the device
+gateway's `/repo/1.root.json` over mutual TLS, trusted on first use, and saved for later runs.
